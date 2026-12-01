@@ -6843,11 +6843,24 @@ function attachmentApiUrl(urlOrKey, forDownload) {
 // Statuses that allow evaluation: ready_for_evaluation, evaluated, awarded, not_awarded, simulated
 // Legacy grace: if status='submitted' but proposal already has text extracted (ocr_job_status='done'
 // or proposal_full_text present), treat as ready so existing proposals keep working.
+// True while some of the vendor's files are still being OCR'd (ocr_pending_files > 0).
+// Mirrors the server's isOcrInProgress(): a counter that has not moved for 15 minutes is
+// treated as stuck (background job killed by a restart/deploy) so it never blocks forever.
+function _ocrStillRunning(p) {
+  var pending = Number(p.ocr_pending_files || 0);
+  if (!(pending > 0)) return false;
+  var t = Date.parse(String(p.updated_at || '').replace(' ', 'T') + 'Z');
+  if (!isFinite(t)) return false;
+  return (Date.now() - t) < 15 * 60 * 1000;
+}
+
 function isEvalReady(p) {
   var s = p.status || 'submitted';
-  if (s === 'ready_for_evaluation' || s === 'evaluated' || s === 'awarded' || s === 'not_awarded' || s === 'simulated') return true;
-  // Legacy: submitted proposals that already have OCR text are considered ready
-  if (s === 'submitted' && (p.ocr_job_status === 'done' || (p.proposal_full_text && p.proposal_full_text.length > 100))) return true;
+  if (s === 'ready_for_evaluation' || s === 'evaluated' || s === 'awarded' || s === 'not_awarded' || s === 'simulated') return !_ocrStillRunning(p);
+  // Legacy: submitted proposals that already have OCR text are considered ready —
+  // but NOT while other files of the same submission are still being read (the first
+  // file's text alone made the proposal look ready and produced a null budget).
+  if (s === 'submitted' && (p.ocr_job_status === 'done' || (p.proposal_full_text && p.proposal_full_text.length > 100))) return !_ocrStillRunning(p);
   // submitted with no text yet — OCR is still running
   return false;
 }
@@ -7679,7 +7692,11 @@ function _buildEvalTabBodies(p, evalData) {
   }
 
   var manualBudgetBanner = '';
-  if (evalData && evalData.validation_status === 'PENDING_MANUAL_REVIEW') {
+  // Also show the manual-entry box when the AI could not read any amount from the documents
+  // (budget_not_found) — previously the commercial score was silently skipped.
+  var _budgetNotFound = !!(evalData && evalData.budget_not_found && !evalData.budget_extracted
+    && ['WRONG_DOCUMENT', 'OUT_OF_SCOPE', 'OCR_PENDING', 'MANUALLY_VALIDATED'].indexOf(evalData.validation_status) === -1);
+  if (evalData && (evalData.validation_status === 'PENDING_MANUAL_REVIEW' || _budgetNotFound)) {
     manualBudgetBanner = '<div style="background:#fffbeb;border:1.5px solid #fcd34d;border-radius:8px;padding:0.75rem 1rem;margin-bottom:1rem;display:flex;flex-direction:column;gap:0.5rem">'
       + '<div style="display:flex;align-items:center;gap:0.5rem;font-weight:700;font-size:0.85rem;color:#92400e"><i class="fas fa-exclamation-triangle"></i>' + t('prop_budget_hd') + '</div>'
       + '<div style="font-size:0.78rem;color:#78350f">' + t('prop_budget_body') + '</div>'

@@ -2779,6 +2779,25 @@ function reorderProposalSections(text: string): string {
   return sorted.join('\n\n').trim()
 }
 
+// ── OCR-in-progress detection ────────────────────────────────────────────────
+// Vendor submissions OCR their files one after another in the background and
+// merge each file's text into proposal_full_text as it finishes. Evaluating
+// after the FIRST file lands (but before the commercial file) makes the budget
+// LLM see technical text only → "0 AED" / budget null (seen 2026-11-28).
+// ocr_pending_files is decremented per finished file; > 0 means files remain.
+// Stale cutoff: every OCR step bumps updated_at, so if nothing has moved for
+// OCR_STALE_MS the background job was probably killed (restart/deploy) and the
+// counter is stuck — stop blocking so the proposal can still be evaluated.
+const OCR_STALE_MS = 15 * 60 * 1000
+function isOcrInProgress(p: any): boolean {
+  const pending = Number(p?.ocr_pending_files ?? 0)
+  if (!(pending > 0)) return false
+  // SQLite datetime('now') is UTC "YYYY-MM-DD HH:MM:SS"
+  const t = Date.parse(String(p?.updated_at || '').replace(' ', 'T') + 'Z')
+  if (!isFinite(t)) return false // unknown age → fail open (old behaviour)
+  return (Date.now() - t) < OCR_STALE_MS
+}
+
 // ── Extract file labels present in proposal_full_text ────────────────────────
 // Returns a Set of lowercase label values e.g. {'technical','commercial','supporting'}
 function extractFileLabels(text: string): Set<string> {
@@ -2939,7 +2958,14 @@ Respond ONLY with JSON: {"is_proposal": true|false, "reason": "<one sentence, ma
       console.log(`[eval-budget-inline] no commercial section label found — using full text: ${proposalText.length} chars`)
     }
 
-    const budgetResult = await runBudgetLLM(budgetInputText, proposal, env.DB, env)
+    let budgetResult = await runBudgetLLM(budgetInputText, proposal, env.DB, env)
+    // All-zero / unparseable result from an isolated commercial section: retry once on the
+    // full proposal text (prices may sit in a file that is not labelled 'commercial').
+    if (!budgetResult.budget_amount && budgetInputText !== proposalText) {
+      console.log(`[eval-budget-inline] commercial section gave no amount — retrying on full text (${proposalText.length} chars)`)
+      const retry = await runBudgetLLM(proposalText, proposal, env.DB, env)
+      if (retry.budget_amount) budgetResult = retry
+    }
     if (budgetResult.budget_amount) {
       budget.amount     = budgetResult.budget_amount
       budget.currency   = budgetResult.budget_currency || 'USD'
@@ -3459,6 +3485,8 @@ Now return the JSON evaluation object.`
     budget_extracted: budget.amount,
     budget_currency: budget.currency,
     budget_confidence: budget.confidence,
+    // true → no amount could be read from the documents; UI shows "not found" + manual entry
+    budget_not_found: !budget.amount,
     duration_extracted: duration,
     strengths,
     weaknesses,
@@ -3565,8 +3593,12 @@ ${proposalText.slice(0, 30_000)}${proposalText.length > 30_000 ? '\n\n[... text 
     if (w) return parseFloat(w[1]) / 4.33
     return 0
   }
-  const llmDuration = (parsed.duration && typeof parsed.duration === 'string') ? parsed.duration : null
-  const dbDuration  = proposal.proposed_duration || null
+  // A duration of "0 months" means "not found", not a real value — never keep or persist it
+  // (the budget LLM answers "0 months" when it only sees text without a timeline).
+  const llmDurationRaw = (parsed.duration && typeof parsed.duration === 'string') ? parsed.duration : null
+  const llmDuration = extractMonths(llmDurationRaw) > 0 ? llmDurationRaw : null
+  const dbDurationRaw = proposal.proposed_duration || null
+  const dbDuration  = extractMonths(dbDurationRaw) > 0 ? dbDurationRaw : null
   const llmMonths   = extractMonths(llmDuration)
   const dbMonths    = extractMonths(dbDuration)
   const duration: string | null = (llmMonths >= dbMonths) ? (llmDuration || dbDuration) : (dbDuration || llmDuration)
@@ -3620,6 +3652,16 @@ apiRouter.post('/rfps/:rfpId/proposals/:proposalId/evaluate', async (c) => {
     const proposal = await c.env.DB.prepare('SELECT * FROM proposals WHERE id=?').bind(proposalId).first<any>()
     if (!proposal) return c.json({ error: 'Proposal not found' }, 404)
 
+    // Refuse to evaluate while some of the vendor's files are still being OCR'd —
+    // otherwise the budget/scoring LLMs see a partial document. UI handles `blocked`.
+    if (isOcrInProgress(proposal)) {
+      console.log(`[evaluate] proposalId=${proposalId} blocked — ocr_pending_files=${proposal.ocr_pending_files}`)
+      return c.json({
+        ok: false, blocked: true, status: 'OCR_PENDING',
+        message: `${proposal.ocr_pending_files} document(s) are still being read. Please wait a minute and try again.`,
+      })
+    }
+
     const evalResult = await evaluateProposal(proposal, rfp, c.env)
 
     if (evalResult.validation_status === 'OCR_PENDING') {
@@ -3669,7 +3711,7 @@ apiRouter.post('/rfps/:rfpId/proposals/evaluate-all', async (c) => {
     // Check if ALL proposals are still OCR-pending — return blocked so UI shows a wait message
     const allPending = proposals.every((p: any) => {
       const text = (p.proposal_full_text || p.technical_proposal || '').trim()
-      return text.length < 200
+      return text.length < 200 || isOcrInProgress(p)
     })
     if (allPending) {
       return c.json({ blocked: true, message: 'Proposals are still being prepared (OCR in progress). Please wait a moment and try again.' })
@@ -3678,6 +3720,11 @@ apiRouter.post('/rfps/:rfpId/proposals/evaluate-all', async (c) => {
     // Run all proposals in parallel — each evaluateProposal() is an independent LLM call
     const settled = await Promise.allSettled(
       proposals.map(async (proposal: any) => {
+        // Skip proposals whose files are still being OCR'd (partial text → wrong budget)
+        if (isOcrInProgress(proposal)) {
+          console.log(`[evaluate-all] proposalId=${proposal.id} skipped — ocr_pending_files=${proposal.ocr_pending_files}`)
+          return { id: proposal.id, status: 'skipped', reason: 'OCR_PENDING' }
+        }
         const evalResult = await evaluateProposal(proposal, rfp, c.env)
 
         if (evalResult.validation_status === 'OCR_PENDING') {
